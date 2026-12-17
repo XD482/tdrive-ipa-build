@@ -56,6 +56,43 @@ jobs:
           print("patched build/ios/main.m")
           PY
           grep -n "NSHomeDirectory" build/ios/main.m
+          # The C setenv above is not enough: Go captures its environment at
+          # runtime startup, before main() runs, so os.Getenv("HOME") in Go
+          # still sees it unset (fix1 failed on device with the same error).
+          # Set HOME from Go itself, derived from the Wails storage path
+          # (.../Library/Application Support), before backend startup reads
+          # any cache/config path.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("internal/app/app.go")
+          s = p.read_text()
+          old = (
+              "\t\tif p := application.Mobile.StoragePath(); p != \"\" {\n"
+              "\t\t\tdatadir.Set(p)\n"
+              "\t\t\tif application.System.IsPlatform(application.PlatformAndroid) {\n"
+              "\t\t\t\tdatadir.SetCache(p)\n"
+              "\t\t\t}\n"
+              "\t\t}\n"
+          )
+          assert old in s, "ServiceStartup storage block not found"
+          new = (
+              "\t\tif p := application.Mobile.StoragePath(); p != \"\" {\n"
+              "\t\t\tdatadir.Set(p)\n"
+              "\t\t\tif application.System.IsPlatform(application.PlatformAndroid) {\n"
+              "\t\t\t\tdatadir.SetCache(p)\n"
+              "\t\t\t}\n"
+              "\t\t\tif os.Getenv(\"HOME\") == \"\" {\n"
+              "\t\t\t\thome := strings.TrimSuffix(p, \"/Library/Application Support\")\n"
+              "\t\t\t\t_ = os.Setenv(\"HOME\", home)\n"
+              "\t\t\t\tdatadir.SetCache(home + \"/Library/Caches\")\n"
+              "\t\t\t}\n"
+              "\t\t}\n"
+          )
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+          print("patched internal/app/app.go")
+          PY
+          grep -n -A3 'os.Getenv("HOME")' internal/app/app.go
 
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
@@ -113,7 +150,7 @@ jobs:
           rm -rf Payload dist
           mkdir -p Payload dist
           cp -R "$APP" Payload/
-          IPA="dist/TDrive-v2.4.0-ios-unsigned-fix1.ipa"
+          IPA="dist/TDrive-v2.4.0-ios-unsigned-fix2.ipa"
           zip -qry "$IPA" Payload
           rm -rf Payload
           unzip -l "$IPA" | head -30
@@ -123,7 +160,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: TDrive-v2.4.0-ios-unsigned-fix1
+          name: TDrive-v2.4.0-ios-unsigned-fix2
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -133,11 +170,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="tdrive-v2.4.0-ios-unsigned-fix1"
+          TAG="tdrive-v2.4.0-ios-unsigned-fix2"
           NOTES="Unsigned TDrive v2.4.0 IPA for physical iPhone (arm64, iOS 16+), built from jeetrex17/TDrive tag v2.4.0 with a startup fix: HOME is set to the app sandbox home so Go cache/config paths resolve on a physical iPhone (upstream v2.4.0 stopped with $HOME is not defined). Re-sign with AltStore, SideStore, ESign, or your own Apple Developer certificate before installing."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-              --title "TDrive v2.4.0 iOS IPA (unsigned, HOME fix)" --notes "$NOTES"
+              --title "TDrive v2.4.0 iOS IPA (unsigned, HOME fix2)" --notes "$NOTES"
           fi
