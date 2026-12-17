@@ -29,6 +29,34 @@ jobs:
           repository: jeetrex17/TDrive
           ref: v2.4.0
 
+      # Upstream v2.4.0 fails on a physical iPhone before the Telegram setup
+      # screen: Go's os.UserCacheDir derives $HOME/Library/Caches, but a
+      # normally launched iOS app has no HOME in its environment, so backend
+      # startup stops with "$HOME is not defined". Point HOME at the app
+      # sandbox home in main() so cache/config paths resolve inside the
+      # container as intended.
+      - name: Patch iOS HOME for Go cache/config dirs
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("build/ios/main.m")
+          s = p.read_text()
+          assert "#include <stdio.h>\n" in s
+          assert "    @autoreleasepool {\n" in s
+          assert "NSHomeDirectory" not in s
+          s = s.replace("#include <stdio.h>\n", "#include <stdio.h>\n#include <stdlib.h>\n", 1)
+          fix = (
+              "    @autoreleasepool {\n"
+              "        if (getenv(\"HOME\") == NULL || getenv(\"HOME\")[0] == '\\0') {\n"
+              "            setenv(\"HOME\", [NSHomeDirectory() UTF8String], 1);\n"
+              "        }\n"
+          )
+          s = s.replace("    @autoreleasepool {\n", fix, 1)
+          p.write_text(s)
+          print("patched build/ios/main.m")
+          PY
+          grep -n "NSHomeDirectory" build/ios/main.m
+
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
@@ -85,7 +113,7 @@ jobs:
           rm -rf Payload dist
           mkdir -p Payload dist
           cp -R "$APP" Payload/
-          IPA="dist/TDrive-v2.4.0-ios-unsigned.ipa"
+          IPA="dist/TDrive-v2.4.0-ios-unsigned-fix1.ipa"
           zip -qry "$IPA" Payload
           rm -rf Payload
           unzip -l "$IPA" | head -30
@@ -95,7 +123,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: TDrive-v2.4.0-ios-unsigned
+          name: TDrive-v2.4.0-ios-unsigned-fix1
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -105,11 +133,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="tdrive-v2.4.0-ios-unsigned"
-          NOTES="Unsigned TDrive v2.4.0 IPA for physical iPhone (arm64, iOS 16+), built from jeetrex17/TDrive tag v2.4.0. Re-sign with AltStore, SideStore, ESign, or your own Apple Developer certificate before installing."
+          TAG="tdrive-v2.4.0-ios-unsigned-fix1"
+          NOTES="Unsigned TDrive v2.4.0 IPA for physical iPhone (arm64, iOS 16+), built from jeetrex17/TDrive tag v2.4.0 with a startup fix: HOME is set to the app sandbox home so Go cache/config paths resolve on a physical iPhone (upstream v2.4.0 stopped with $HOME is not defined). Re-sign with AltStore, SideStore, ESign, or your own Apple Developer certificate before installing."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-              --title "TDrive v2.4.0 iOS IPA (unsigned)" --notes "$NOTES"
+              --title "TDrive v2.4.0 iOS IPA (unsigned, HOME fix)" --notes "$NOTES"
           fi
